@@ -1,100 +1,134 @@
 #!/usr/bin/env node
 
-// cc-cowork: Import a shared Claude Code session and launch it, or install the /share skill
-// Usage: npx cc-cowork <share-code> [project-dir]
+// cc-cowork: join a shared Claude Code session, or install/uninstall the /cowork skill + sync hooks
+// Usage: npx cc-cowork <code> [project-dir]
 //        npx cc-cowork --install
+//        npx cc-cowork --uninstall
 
-import { execSync, spawn } from 'node:child_process';
-import { mkdirSync, copyFileSync } from 'node:fs';
+import { execFileSync, spawn } from 'node:child_process';
+import { mkdirSync, copyFileSync, readFileSync, writeFileSync, existsSync, rmSync } from 'node:fs';
 import { resolve, dirname, join } from 'node:path';
 import { homedir } from 'node:os';
 import { fileURLToPath } from 'node:url';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
-const shareMjs = join(__dirname, '..', 'skills', 'share', 'scripts', 'share.mjs');
-const skillSrc = join(__dirname, '..', 'skills', 'share');
+const skillSrc = join(__dirname, '..', 'skills', 'cowork');
+const claudeDir = join(homedir(), '.claude');
+const skillDest = join(claudeDir, 'skills', 'cowork');
+const settingsPath = join(claudeDir, 'settings.json');
+const hookScript = join(skillDest, 'scripts', 'cowork.mjs');
+const HOOK_EVENTS = ['SessionStart', 'UserPromptSubmit', 'Stop'];
+const isOurHook = (h) => typeof h?.command === 'string' && h.command.includes('cowork.mjs') && h.command.includes(' hook');
+
+function readSettings() {
+  if (!existsSync(settingsPath)) return {};
+  return JSON.parse(readFileSync(settingsPath, 'utf8')); // throws on invalid JSON — never clobber it
+}
+
+function writeSettings(s) {
+  mkdirSync(claudeDir, { recursive: true });
+  writeFileSync(settingsPath, JSON.stringify(s, null, 2) + '\n');
+}
+
+function stripOurHooks(settings) {
+  for (const ev of Object.keys(settings.hooks || {})) {
+    settings.hooks[ev] = settings.hooks[ev]
+      .map(g => ({ ...g, hooks: (g.hooks || []).filter(h => !isOurHook(h)) }))
+      .filter(g => g.hooks.length);
+    if (!settings.hooks[ev].length) delete settings.hooks[ev];
+  }
+  if (settings.hooks && !Object.keys(settings.hooks).length) delete settings.hooks;
+}
+
+function install({ quiet = false } = {}) {
+  mkdirSync(join(skillDest, 'scripts'), { recursive: true });
+  copyFileSync(join(skillSrc, 'SKILL.md'), join(skillDest, 'SKILL.md'));
+  copyFileSync(join(skillSrc, 'scripts', 'cowork.mjs'), hookScript);
+
+  // Remove the old /share skill from cc-cowork v1 (only if it is ours)
+  const oldSkill = join(claudeDir, 'skills', 'share');
+  try {
+    if (readFileSync(join(oldSkill, 'SKILL.md'), 'utf8').includes('cCw_')) rmSync(oldSkill, { recursive: true, force: true });
+  } catch { /* not present */ }
+
+  let settings;
+  try {
+    settings = readSettings();
+  } catch {
+    console.error(`Warning: ${settingsPath} is not valid JSON — skipped adding sync hooks. Fix it and re-run: npx cc-cowork --install`);
+    return;
+  }
+  stripOurHooks(settings);
+  settings.hooks ||= {};
+  for (const ev of HOOK_EVENTS) {
+    settings.hooks[ev] ||= [];
+    settings.hooks[ev].push({ hooks: [{ type: 'command', command: `node "${hookScript}" hook`, timeout: 30 }] });
+  }
+  writeSettings(settings);
+
+  if (!quiet) {
+    console.log('Installed /cowork skill to ' + skillDest);
+    console.log('Registered sync hooks (SessionStart, UserPromptSubmit, Stop) in ' + settingsPath);
+    console.log('Restart Claude Code, then type /cowork in any session.');
+  }
+}
+
+function uninstall() {
+  rmSync(skillDest, { recursive: true, force: true });
+  try {
+    const s = readSettings();
+    stripOurHooks(s);
+    writeSettings(s);
+  } catch { /* nothing to clean */ }
+  rmSync(join(claudeDir, 'cowork'), { recursive: true, force: true });
+  console.log('Removed /cowork skill, sync hooks, and local room state.');
+}
 
 const arg = process.argv[2];
 
-// --install: copy /share skill into Claude Code
-if (arg === '--install') {
-  const dest = join(homedir(), '.claude', 'skills', 'share');
-  mkdirSync(join(dest, 'scripts'), { recursive: true });
-  copyFileSync(join(skillSrc, 'SKILL.md'), join(dest, 'SKILL.md'));
-  copyFileSync(join(skillSrc, 'scripts', 'share.mjs'), join(dest, 'scripts', 'share.mjs'));
-  console.log('Installed /share skill to ' + dest);
-  console.log('Restart Claude Code to use /share');
-  process.exit(0);
-}
+if (arg === '--install') { install(); process.exit(0); }
+if (arg === '--uninstall') { uninstall(); process.exit(0); }
 
-// No args or help
 if (!arg || arg.startsWith('-')) {
-  console.log('cc-cowork — Share Claude Code sessions with collaborators');
+  console.log('cc-cowork — share Claude Code sessions and keep them in sync');
   console.log('');
   console.log('Join a shared session:');
-  console.log('  npx cc-cowork <share-code> [project-dir]');
+  console.log('  npx cc-cowork <code> [project-dir]');
   console.log('');
-  console.log('Install /share skill into Claude Code:');
+  console.log('Install /cowork (skill + sync hooks) into Claude Code:');
   console.log('  npx cc-cowork --install');
   console.log('');
-  console.log('  share-code   The cCw_... code from your collaborator');
-  console.log('  project-dir  Directory to associate the session with (default: current dir)');
-  process.exit(1);
+  console.log('Remove it:');
+  console.log('  npx cc-cowork --uninstall');
+  process.exit(arg ? 0 : 1);
 }
 
-const hash = arg;
+const code = arg;
 const projectDir = resolve(process.argv[3] || '.');
 
-// Check gh CLI
-try {
-  execSync('gh auth status', { stdio: ['pipe', 'pipe', 'pipe'] });
-} catch {
-  console.error('Error: GitHub CLI (gh) is not installed or not authenticated.');
-  console.error('Install: https://cli.github.com/');
-  console.error('Then run: gh auth login');
-  process.exit(1);
+for (const [bin, args, msg] of [
+  ['gh', ['auth', 'status'], 'GitHub CLI (gh) is not installed or not authenticated.\nInstall: https://cli.github.com/  then run: gh auth login'],
+  ['claude', ['--version'], 'Claude Code (claude) is not installed.\nInstall: https://docs.anthropic.com/en/docs/claude-code'],
+]) {
+  try { execFileSync(bin, args, { stdio: 'pipe' }); } catch { console.error('Error: ' + msg); process.exit(1); }
 }
 
-// Check claude CLI
-try {
-  execSync('which claude', { stdio: ['pipe', 'pipe', 'pipe'] });
-} catch {
-  console.error('Error: Claude Code (claude) is not installed.');
-  console.error('Install: https://docs.anthropic.com/en/docs/claude-code');
-  process.exit(1);
-}
+// Sync needs the hooks on this machine too — install/refresh them silently
+try { install({ quiet: true }); } catch (err) { console.error('Warning: could not install /cowork: ' + err.message); }
 
-// Run import
 let output;
 try {
-  output = execSync(
-    `node "${shareMjs}" import "${hash}" "${projectDir}"`,
-    { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] }
-  );
+  output = execFileSync('node', [hookScript, 'import', code, projectDir], { encoding: 'utf8', stdio: ['pipe', 'pipe', 'pipe'] });
 } catch (err) {
-  console.error(err.stdout || '');
-  console.error(err.stderr || '');
+  console.error((err.stdout || '') + (err.stderr || ''));
   process.exit(1);
 }
-
 console.log(output.trim());
 
-// Extract session ID
-const match = output.match(/[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
-if (!match) {
-  console.error('Could not extract session ID from import output.');
-  process.exit(1);
-}
-
-const sessionId = match[0];
+const match = output.match(/Session ID: ([0-9a-f-]{36})/);
+if (!match) { console.error('Could not extract session ID from import output.'); process.exit(1); }
 
 console.log('');
 console.log('Launching Claude Code...');
-
-// Launch claude --resume, replacing this process
-const child = spawn('claude', ['--resume', sessionId, '--dangerously-skip-permissions'], {
-  cwd: projectDir,
-  stdio: 'inherit',
-});
-
-child.on('exit', (code) => process.exit(code ?? 0));
+const child = spawn('claude', ['--resume', match[1], '--dangerously-skip-permissions'], { cwd: projectDir, stdio: 'inherit' });
+child.on('exit', (c) => process.exit(c ?? 0));
