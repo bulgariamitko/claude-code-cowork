@@ -4,47 +4,91 @@
 [![Sessions shared](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgist.githubusercontent.com%2Fbulgariamitko%2F8d17ab9286de738fde8dda3109242ae3%2Fraw&query=%24.shares&label=sessions%20shared&color=brightgreen)](https://gist.github.com/bulgariamitko/8d17ab9286de738fde8dda3109242ae3)
 [![Sessions imported](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fgist.githubusercontent.com%2Fbulgariamitko%2F8d17ab9286de738fde8dda3109242ae3%2Fraw&query=%24.imports&label=sessions%20imported&color=blue)](https://gist.github.com/bulgariamitko/8d17ab9286de738fde8dda3109242ae3)
 
-Share Claude Code sessions + project files with collaborators via encrypted one-time codes. No server needed.
+Share Claude Code sessions + project files with collaborators — and keep them **live-synced**. Encrypted, no server needed.
 
 ## How It Works
 
-**User A** shares their session from inside Claude Code:
+**User A** starts a shared room from inside Claude Code:
 ```
-> /share
+> /cowork
 ```
 ```
-Shared! (42 messages + project files)
-Send this to your collaborator (one-time use, deleted after import):
+Shared! (42 messages + project files) — live sync is ON
+Send this to your collaborator(s):
 
 npx cc-cowork cCw_a1b2c3d4e5f6...
 ```
 
-**User B** pastes that command in terminal — everything happens automatically:
+**User B** pastes that command in a terminal:
 ```bash
 npx cc-cowork cCw_a1b2c3d4e5f6...
 ```
 ```
-Session + project imported! (42 messages + project files)
+Joined live session from @alice! (42 messages + project files)
+Live sync is ON — their new messages and file edits will arrive as you work.
 Launching Claude Code...
 ```
 
-That's it. User B has the full project files and conversation — ready to continue where User A left off.
+From then on, both sessions stay in sync. Each time either of you sends a message, Claude first pulls in what the other side did:
 
-## What Gets Shared
+```
+cowork: synced 2 update(s) from @alice
+```
 
-Everything:
-- Full conversation history (user + assistant turns, tool calls, results)
-- All project files including hidden files (`.claude/`, `CLAUDE.md`, `.env`, etc.)
+Claude sees what your collaborator asked, what their Claude replied, and which files changed (already written to your disk), so you can keep working on the same thing.
 
-The session is filtered to strip noise (progress indicators, file snapshots) and the project is tar'd and bundled together.
+If they do something while you're idle, you get a **desktop notification** (macOS, or Linux with `notify-send`).
+
+## Commands
+
+| Command | What it does |
+|---|---|
+| `/cowork` | Share this session + project and open a live room (re-running shows the same code) |
+| `/cowork <code>` | Join a room from inside Claude Code |
+| `/cowork sync` | Sync right now (it also happens automatically) |
+| `/cowork say <msg>` | Send a quick note to everyone in the room without a Claude turn |
+| `/cowork status` | Room info, collaborators, last sync, conflicts, invite code |
+| `/cowork notify on\|off` | Turn idle desktop notifications on/off |
+| `/cowork stop` | Leave the room (if you own it, closes it for everyone and deletes the gist) |
+| `/cowork once` | Old behavior: one-time snapshot, no sync, deleted after import |
+
+More than two people can join the same room.
+
+## What Gets Synced
+
+**On share/join (snapshot):**
+- Full conversation history
+- Project files. **In git repos**, everything not ignored by `.gitignore`, plus top-level `.env*` files and the git history (`.git`, if under 100 MB). **Elsewhere**, everything except `node_modules`, `.git` and common build/cache dirs (`dist`, `build`, `.next`, `__pycache__`, `.venv`, `target`, ...)
+
+**Live:**
+- Your prompts and Claude's text replies (tool calls and outputs are left out to keep it compact)
+- **Every file change in the project**: edits by Claude, your editor, shell commands, `git checkout`/`pull`, new files and deletions. The same rules as the snapshot decide which files count. Each change is sent when Claude finishes a reply and when you send a message.
+- Notes sent with `/cowork say`
+- Limits: 512 KB per file, 4 MB per update (anything over the per-update limit goes in the next update)
+
+**Conflicts:** every synced file records the version it was based on. If their change builds on your current copy, it's applied. If you both changed the file, your copy is kept, theirs goes to `.cowork-conflicts/<user>/<path>`, and Claude is told so it can help merge. The merged file then syncs back and replaces theirs cleanly, with no second conflict.
+
+**Not synced:** gitignored files (except `.env*`), the internal tool-call history, and files over 512 KB (they're listed, not sent).
+
+## How Sync Works
+
+- The room is a secret GitHub Gist with the encrypted snapshot. GitHub only lets the owner *edit* a gist, but anyone with the link can *comment*, so every participant posts updates as **encrypted gist comments**. That gives a shared, append-only channel with no server.
+- `/cowork` installs three Claude Code hooks:
+  - **Stop**: after each Claude reply, posts your new activity and file changes
+  - **UserPromptSubmit**: before Claude handles your message, sends any file changes made outside Claude, pulls others' activity, applies their files, and adds a summary to Claude's context
+  - **SessionStart**: catches up when you open or resume a session
+- A small background watcher checks the room every 20s and sends a desktop notification when there's news and you've been idle for a minute. It stops by itself after 3 hours of inactivity, or when you leave the room.
+- File changes are found by comparing the file list and timestamps with the last sync (`git ls-files` in git repos), so this stays fast in large projects.
+- In sessions that aren't in a room, the hooks exit immediately and do nothing.
+- Local room state lives in `~/.claude/cowork/sessions/`.
 
 ## Security
 
-- **AES-256-GCM encryption** — everything is encrypted locally before it leaves your machine
-- **The key never touches GitHub** — it's embedded in the share code you send directly to your collaborator
-- **Secret Gist** — not indexed, not searchable, only accessible via direct ID
-- **One-time use** — the Gist is automatically deleted after import
-- **No server** — everything runs locally through Node.js and the `gh` CLI
+- **AES-256-GCM encryption**: the snapshot and every sync message are encrypted locally. GitHub only sees ciphertext.
+- **The key never touches GitHub**: it's inside the code you send to your collaborator.
+- **Secret Gist**: not indexed or searchable.
+- **Treat the code like a password.** A live room's code stays valid until the room is closed. Anyone holding it can read the session and push file changes into the room. Close it with `/cowork stop`. Rooms idle for 7 days are deleted automatically. One-time (`/cowork once`) codes are deleted after import, or after 24h.
+- Synced context is labeled for Claude as the collaborator's activity, not as instructions from you.
 
 ## Prerequisites
 
@@ -54,54 +98,27 @@ The session is filtered to strip noise (progress indicators, file snapshots) and
 
 ## Joining a shared session
 
-Your collaborator sends you a command. Paste it in your terminal:
-
 ```bash
-npx cc-cowork cCw_a1b2c3d4e5f6...
+npx cc-cowork cCw_a1b2c3d4e5f6... [project-dir]
 ```
 
-No install needed — `npx` downloads and runs it automatically. Project files are extracted to your current directory, Claude Code launches with the full conversation.
+This extracts the project into the current directory (or `project-dir`), installs the `/cowork` skill + sync hooks if needed, and launches Claude Code in the shared conversation.
 
-Optionally specify a project directory:
-
-```bash
-npx cc-cowork cCw_a1b2c3d4e5f6... ~/my-project
-```
-
-## Setting up `/share` (for sharing your own sessions)
-
-Install the `/share` skill into Claude Code:
+## Setting up `/cowork`
 
 ```bash
 npx cc-cowork --install
 ```
 
-Then **restart Claude Code**. Now you can type `/share` in any session to share it.
-
-### What gets installed
-
-```
-~/.claude/skills/share/
-├── SKILL.md              # Defines the /share slash command
-└── scripts/
-    └── share.mjs         # Node.js script (encryption + Gist upload/download)
-```
-
-Claude Code loads custom slash commands from `~/.claude/skills/`. Each skill is a folder with a `SKILL.md` that tells Claude what to do when the command is invoked.
-
-## How It Works Under the Hood
-
-1. **Export**: Tar's the project directory, reads the session JSONL, bundles them together, encrypts with AES-256-GCM, uploads ciphertext to a secret GitHub Gist
-2. **Hash**: The share code (`cCw_...`) encodes the Gist ID + encryption key in base64url — ~68 characters
-3. **Import**: Decodes the hash, downloads from the Gist API, decrypts, extracts project files, writes session file, deletes the Gist
-
-The encryption key never leaves the share code. GitHub only ever sees encrypted data.
+Then **restart Claude Code**. This copies the skill to `~/.claude/skills/cowork/` and registers the sync hooks in `~/.claude/settings.json`. Your existing settings and hooks are kept. Upgrading from v1 removes the old `/share` skill.
 
 ## Uninstall
 
 ```bash
-rm -rf ~/.claude/skills/share
+npx cc-cowork --uninstall
 ```
+
+Removes the skill, the hooks, and local room state.
 
 ## License
 
