@@ -1,7 +1,7 @@
 {
   "name": "cc-cowork",
-  "version": "1.4.1",
-  "description": "Share Claude Code sessions with collaborators via encrypted one-time codes",
+  "version": "2.1.0",
+  "description": "Share Claude Code sessions with collaborators and keep them live-synced via encrypted codes",
   "type": "module",
   "bin": {
     "cc-cowork": "bin/cc-cowork"
@@ -11,7 +11,9 @@
     "claude-code",
     "session-sharing",
     "collaboration",
-    "pair-programming"
+    "pair-programming",
+    "sync",
+    "cowork"
   ],
   "author": "Dimitar Klaturov",
   "license": "MIT",
