@@ -46,6 +46,15 @@ While your Claude is idle (no reply running for a minute), file changes also syn
 - **Notes:** `/cowork say` posts an encrypted comment to the room. The other person sees it **directly in their Claude Code** (`💬 @alice: …`) at their next message, as a desktop notification if they're idle, and their Claude gets it as context too.
 - **Status line (optional):** `node ~/.claude/skills/cowork/scripts/cowork.mjs statusline` reads Claude Code's status-line JSON on stdin and prints e.g. `👥 cowork ● @bob ○ @carol · 2 new` (nothing outside a room, no network calls). Use it as your `statusLine` command, or call it from your own status-line script.
 
+### Asking a coworker's Claude to do something
+
+`/cowork ask @maria <task>` sends a request to maria. She sees it in her Claude Code (`📥 @dimitar asks you (#7d04eb): … — /cowork accept or /cowork decline`) and as a desktop notification. Nothing happens until she decides:
+
+- `/cowork accept`: her Claude does the task in her session, in front of her, with her normal permission prompts. When the turn ends, the final reply goes back to you automatically: `📬 @maria answered #7d04eb: …`. Files she changed sync into your project as usual.
+- `/cowork decline [reason]`: you get `🚫 @maria declined #7d04eb: <reason>`.
+
+You see `⏳ accepted` while she works. `/cowork requests` lists what's waiting for you and what you've asked. A request is never carried out unless the person it's sent to accepts it. Her Claude is told to treat requests as information only, so the person who accepts is in control of their own machine and usage.
+
 ### Updating
 
 cc-cowork **updates itself**. Once a day, when you send a message, a background check asks npm for the latest version. It doesn't slow down your message. If there's a newer one, it installs it silently, and you see once: `cowork updated itself 2.2.0 → 2.3.0`. If someone in your room is already on a newer version, yours updates right away. Rooms you're in pick up new sync code immediately. Restart Claude Code to get new `/cowork` commands.
@@ -63,6 +72,9 @@ cc-cowork **updates itself**. Once a day, when you send a message, a background 
 | `/cowork sync` | Sync right now (it also happens automatically) |
 | `/cowork say <msg>` | Send a quick note to everyone in the room without a Claude turn |
 | `/cowork say @bob @carol <msg>` | Send a note to specific people only (GitHub usernames) |
+| `/cowork ask @bob <task>` | Ask bob's Claude to do something. Bob accepts or declines; the answer comes back to you |
+| `/cowork accept [id]` / `/cowork decline [id] [reason]` | Answer a request someone sent you |
+| `/cowork requests` | Requests waiting for you, and the status of the ones you sent |
 | `/cowork status` | Room info, collaborators, last sync, conflicts, invite code |
 | `/cowork live on\|off` | Turn background file sync while idle on/off (on by default) |
 | `/cowork notify on\|off` | Turn idle desktop notifications on/off |
