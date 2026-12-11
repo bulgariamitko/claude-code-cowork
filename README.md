@@ -43,7 +43,7 @@ While your Claude is idle (no reply running for a minute), file changes also syn
 
 - **Joining:** when someone joins you see `cowork · 👋 @bob joined` at your next message, or as a desktop notification if you're idle. When you start or resume a session you see `👥 cowork room: @bob (online), @carol (away, 2h ago)`.
 - **Online/away:** while someone's Claude Code session is open, it sends a small encrypted heartbeat every 10 minutes. "Online" means you've heard from them in the last 15 minutes. `/cowork status` lists everyone, when they were last seen, and their cc-cowork version.
-- **Notes:** `/cowork say` posts an encrypted comment to the room. The other person sees it **directly in their Claude Code** (`💬 @alice: …`) at their next message, as a desktop notification if they're idle, and their Claude gets it as context too.
+- **Notes:** `/cowork say` posts an encrypted note to the room. The other person sees it **directly in their Claude Code** (`💬 @alice: …`) at their next message, as a desktop notification if they're idle, and their Claude gets it as context too.
 - **Status line (optional):** `node ~/.claude/skills/cowork/scripts/cowork.mjs statusline` reads Claude Code's status-line JSON on stdin and prints e.g. `👥 cowork ● @bob ○ @carol · 2 new` (nothing outside a room, no network calls). Use it as your `statusLine` command, or call it from your own status-line script.
 
 ### Asking a coworker's Claude to do something
@@ -70,6 +70,7 @@ cc-cowork **updates itself**. Once a day, when you send a message, a background 
 | `/cowork` | Share this session + project and open a live room (re-running shows the same code) |
 | `/cowork <code>` | Join a room from inside Claude Code |
 | `/cowork sync` | Sync right now (it also happens automatically) |
+| `/cowork sync all` | Send held-back bulk changes too (in 1 MB batches, up to 100 MB per run) |
 | `/cowork say <msg>` | Send a quick note to everyone in the room without a Claude turn |
 | `/cowork say @bob @carol <msg>` | Send a note to specific people only (GitHub usernames) |
 | `/cowork ask @bob <task>` | Ask bob's Claude to do something. Bob accepts or declines; the answer comes back to you |
@@ -94,7 +95,9 @@ More than two people can join the same room.
 - Your prompts and Claude's text replies (tool calls and outputs are left out to keep it compact)
 - **Every file change in the project**: edits by Claude, your editor, shell commands, `git checkout`/`pull`, new files and deletions. The same rules as the snapshot decide which files count. Each change is sent when Claude finishes a reply and when you send a message.
 - Notes sent with `/cowork say`. A note with `@names` goes only to those people's Claude (it's still encrypted with the room key, so treat it as "addressed", not private)
-- Limits: 512 KB per file, 4 MB per update (anything over the per-update limit goes in the next update)
+- Limits: 512 KB per file, 1 MB per update (anything over the per-update limit goes in the next update)
+- **Bulk changes are held back:** if more than 300 files (or 25 MB) change at once outside Claude, for example a downloaded folder of images, they are not live-synced. You see `⏸ 2844 changed files (305 MB) were NOT synced … (mostly img/)` once. Files Claude edits still sync. Send them anyway with `/cowork sync all`, or keep them out for good with a `.coworkignore` file.
+- **`.coworkignore`** in the project root works like a simple `.gitignore` (`img/`, `*.png`, `assets/**/*.mp4`, `# comments`). It applies to everyone in the room, since the file itself syncs.
 
 **Editing the same file at the same time:** every synced file records the version it was based on, and every version that passes through the room is kept locally.
 - Their change builds on your current copy: it's applied.
@@ -105,7 +108,9 @@ More than two people can join the same room.
 
 ## How Sync Works
 
-- The room is a secret GitHub Gist with the encrypted snapshot. GitHub only lets the owner *edit* a gist, but anyone with the link can *comment*, so every participant posts updates as **encrypted gist comments**. That gives a shared, append-only channel with no server.
+- The room is a secret GitHub Gist with the encrypted snapshot. Each participant also has their own secret **outbox** gist, where they write their encrypted updates. Everyone polls the others' outboxes, using cached requests that cost almost nothing when nothing has changed. That gives a shared channel with no server.
+- **No email floods:** GitHub emails a gist's owner about every comment, so the only comment anyone posts is one "joined" message announcing their outbox. Updates, notes, requests and heartbeats go to outboxes, which send no emails. (Before 2.4.0 every update was a comment. While someone in the room is still on an older version, updates are also posted as comments so they keep working, until they auto-update.)
+- If GitHub refuses an update (rate limit, offline), cc-cowork waits 2, 4, 8 … up to 30 minutes before trying again, instead of retrying on every poll.
 - `/cowork` installs three Claude Code hooks:
   - **Stop**: after each Claude reply, posts your new activity and file changes
   - **UserPromptSubmit**: before Claude handles your message, sends any file changes made outside Claude, pulls others' activity, applies their files, and adds a summary to Claude's context

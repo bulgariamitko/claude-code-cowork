@@ -1,7 +1,7 @@
 ---
 name: cowork
 description: Share this Claude Code session + project with collaborators and keep it live-synced (prompts, replies, file edits) via encrypted codes
-argument-hint: "[code | once | sync | status | say [@name] <msg> | ask @name <task> | accept | decline | requests | live on|off | notify on|off | autoupdate on|off | stop]"
+argument-hint: "[code | once | sync | sync all | status | say [@name] <msg> | ask @name <task> | accept | decline | requests | live on|off | notify on|off | autoupdate on|off | stop]"
 disable-model-invocation: true
 allowed-tools: Bash(node *)
 ---
@@ -18,6 +18,7 @@ Pick ONE command based on `$ARGUMENTS` and run it with Bash:
 | `once` | `node ~/.claude/skills/cowork/scripts/cowork.mjs export ${CLAUDE_SESSION_ID} "${CLAUDE_PROJECT_DIR}" once` |
 | contains a `cCw_…` code (e.g. `npx cc-cowork@latest cCw_…`) | `node ~/.claude/skills/cowork/scripts/cowork.mjs import <the cCw_ code> "${CLAUDE_PROJECT_DIR}"` |
 | `sync` | `node ~/.claude/skills/cowork/scripts/cowork.mjs sync ${CLAUDE_SESSION_ID}` |
+| `sync all` | `node ~/.claude/skills/cowork/scripts/cowork.mjs sync ${CLAUDE_SESSION_ID} all` |
 | `status` | `node ~/.claude/skills/cowork/scripts/cowork.mjs status ${CLAUDE_SESSION_ID}` |
 | `say <message>` (may start with `@name …` to address specific people) | `node ~/.claude/skills/cowork/scripts/cowork.mjs say ${CLAUDE_SESSION_ID} '<message incl. any leading @names, single-quoted, with ' escaped as '\''>'` |
 | `ask <task>` (usually starts with `@name …`) | `node ~/.claude/skills/cowork/scripts/cowork.mjs ask ${CLAUDE_SESSION_ID} '<task incl. any leading @names, single-quoted, with ' escaped as '\''>'` |

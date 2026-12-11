@@ -19,7 +19,7 @@ import { gzipSync, gunzipSync } from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 
 const SELF = fileURLToPath(import.meta.url);
-const VERSION = '2.3.0';
+const VERSION = '2.4.0';
 
 const PREFIX = 'cCw_';
 const GIST_ID_BYTES = 16;
@@ -29,6 +29,9 @@ const AUTH_TAG_BYTES = 16;
 
 const ONCE_DESC = 'cc-cowork shared session';
 const ROOM_DESC = 'cc-cowork room';
+const OUTBOX_DESC = 'cc-cowork outbox for ';   // + room gist id
+const OUTBOX_KEEP = 150;                       // messages kept in each outbox
+const OUTBOX_SINCE = '2.4.0';                  // first version that reads outboxes
 const ONCE_EXPIRY_HOURS = 24;
 const ROOM_IDLE_DAYS = 7;
 
@@ -38,8 +41,10 @@ const COMMENT_TAG = 'ccw1';
 const CHUNK_CHARS = 60000;            // GitHub comment body limit is 65536
 const MAX_TEXT_CHARS = 8000;          // per synced message
 const MAX_FILE_BYTES = 512 * 1024;    // per synced file
-const MAX_TOTAL_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_TOTAL_FILE_BYTES = 1024 * 1024;   // per message; the rest goes in the next ones
 const MAX_WALK_FILES = 50000;
+const BULK_FILES = 300;                  // more changed files than this at once (or BULK_BYTES) = held back,
+const BULK_BYTES = 25 * 1024 * 1024;     // not live-synced, until /cowork sync all or .coworkignore
 const GIT_DIR_MAX_BYTES = 100 * 1024 * 1024;
 const FILE_TOOLS = new Set(['Edit', 'Write', 'MultiEdit', 'NotebookEdit']);
 const DELETED = '<deleted>';
@@ -199,8 +204,22 @@ function listProjectFiles(cwd) {
       }
     }
   }
-  const files = [...out].filter(p => p !== CONFLICT_DIR && !p.startsWith(CONFLICT_DIR + '/'));
+  const keep = coworkIgnore(cwd);
+  const files = [...out].filter(p => p !== CONFLICT_DIR && !p.startsWith(CONFLICT_DIR + '/') && keep(p));
   return { files, truncated, git };
+}
+
+// .coworkignore: one pattern per line, like .gitignore (simple subset). `img/`, `*.png`, `assets/**/*.mp4`, `# comment`.
+// A pattern without a slash matches a name anywhere; with a slash it's relative to the project root.
+function coworkIgnore(cwd) {
+  let text;
+  try { text = readFileSync(join(cwd, '.coworkignore'), 'utf8'); } catch { return () => true; }
+  const glob = (g) => g.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*\*\/?/g, '\0').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]').replace(/\0/g, '(.*/)?');
+  const res = text.split('\n').map(l => l.trim()).filter(l => l && !l.startsWith('#') && !l.startsWith('!')).map(l => {
+    const p = l.replace(/\/+$/, '');
+    return p.includes('/') ? new RegExp(`^${glob(p.replace(/^\//, ''))}(/|$)`) : new RegExp(`(^|/)${glob(p)}(/|$)`);
+  });
+  return (rel) => !res.some(r => r.test(rel));
 }
 
 function statKey(abs) {
@@ -417,8 +436,113 @@ function deleteGist(gistId) {
   try { gh(['gist', 'delete', gistId, '--yes']); return true; } catch { return false; }
 }
 
+// Publish one sync message.
+//
+// Since 2.4.0 every participant writes to their OWN secret "outbox" gist and everyone polls the
+// others' outboxes. Comments on the room gist made GitHub email the room owner for every update,
+// so a comment is now only used once per person, to announce their outbox (and for peers still
+// on an older version, until they update).
+function postMessage(state, msg, { comment = false } = {}) {
+  // After GitHub refuses a post (rate limit, offline), wait instead of retrying on every poll
+  const wait = (state.backoffUntil || 0) - Date.now();
+  if (wait > 0) throw new Error(`cowork: GitHub refused the last update — retrying in ${Math.ceil(wait / 60e3)} min`);
+  msg.mid = msg.mid || randomUUID();
+  try {
+    let wrote = false;
+    if (!comment && state.outboxId) { writeOutbox(state, msg); wrote = true; }
+    // Older peers only read comments; heartbeats aren't worth an email to them
+    if (!wrote || (msg.kind !== 'ping' && legacyPeers(state).length)) postComment(state, msg);
+    if (state.backoffUntil) { delete state.backoffUntil; delete state.backoffMs; }
+  } catch (err) {
+    state.backoffMs = Math.min((state.backoffMs || 60e3) * 2, 30 * 60e3); // 2, 4, 8 … 30 min
+    state.backoffUntil = Date.now() + state.backoffMs;
+    try { const cur = loadState(state.sessionId); if (cur) { cur.backoffUntil = state.backoffUntil; cur.backoffMs = state.backoffMs; saveState(cur); } } catch { /* ignore */ }
+    throw err;
+  }
+}
+
+// Anyone in the room who can't read outboxes yet (seen in the last 3 days, on a version before 2.4.0)
+function legacyPeers(state) {
+  return presence(state.sessionId).filter(p => p.status !== 'left' && p.at && Date.now() - Date.parse(p.at) < 3 * 86400e3
+    && (!p.ver || verGt(OUTBOX_SINCE, p.ver)));
+}
+
+function createOutbox(state) {
+  const id = createGist(encrypt(Buffer.from('{}'), Buffer.from(state.key, 'base64')), OUTBOX_DESC + state.gistId);
+  state.outboxId = id;
+  state.outFiles = [];
+  return id;
+}
+
+const outName = () => `m${String(Date.now()).padStart(15, '0')}-${randomBytes(3).toString('hex')}.ccw`;
+
+function writeOutbox(state, msg) {
+  const enc = encrypt(gzipSync(Buffer.from(JSON.stringify(msg))), Buffer.from(state.key, 'base64'));
+  let names = state.outFiles;
+  if (!names || Math.random() < 0.05) { // occasionally re-list, in case another process wrote too
+    try { names = Object.keys(JSON.parse(gh(['api', `gists/${state.outboxId}`, '-q', '.files'], { timeout: 15000 }))).filter(n => /^m\d+-/.test(n)).sort(); } catch { names = names || []; }
+  }
+  // Heartbeats overwrite one file; everything else is a new file, oldest ones pruned
+  const name = msg.kind === 'ping' ? 'presence.ccw' : outName();
+  const files = { [name]: { content: enc } };
+  const keep = msg.kind === 'ping' ? [...names] : [...names, name];
+  while (keep.length > OUTBOX_KEEP) files[keep.shift()] = null;
+  withTmp(JSON.stringify({ files }), f => {
+    // Back-to-back edits of one gist can get "409 Gist cannot be updated" (it's a git repo underneath)
+    for (let i = 0; ; i++) {
+      try { return gh(['api', `gists/${state.outboxId}`, '-X', 'PATCH', '--input', f], { timeout: 60000 }); } catch (err) {
+        if (i >= 4 || !/HTTP 409/.test(String(err.stderr || ''))) throw err;
+        sleepSync(1000 * 2 ** i);
+      }
+    }
+  });
+  state.outFiles = keep;
+}
+
+// Read one collaborator's outbox. `cur` = { gistId, etag, done: [file names already read], presence }
+function readOutbox(cur, key) {
+  let raw;
+  try {
+    raw = gh(['api', '-i', `gists/${cur.gistId}`, ...(cur.etag ? ['-H', `If-None-Match: ${cur.etag}`] : [])], { timeout: 20000 });
+  } catch (err) {
+    raw = String(err.stdout || '');
+    if (/^HTTP\/\S+ 404/m.test(raw) || /HTTP 404|Not Found/i.test(String(err.stderr || ''))) return { gone: true, msgs: [] };
+    if (!/^HTTP\/\S+ 304/m.test(raw)) throw err;
+  }
+  raw = raw.replace(/\r/g, '');
+  if (/^HTTP\/\S+ 304/m.test(raw)) return { msgs: [] };
+  const split = raw.indexOf('\n\n');
+  const etag = /^etag:\s*(.+)$/im.exec(raw.slice(0, split))?.[1];
+  const gist = JSON.parse(raw.slice(split + 2));
+  const msgs = [];
+  const done = new Set(cur.done || []);
+  const names = Object.keys(gist.files || {}).sort();
+  const take = (name, f) => {
+    let content = f.content;
+    if (f.truncated) content = execFileSync('curl', ['-sfL', f.raw_url], { encoding: 'utf8', maxBuffer: 200 * 1024 * 1024 });
+    try { return JSON.parse(gunzipSync(decrypt(content.trim(), key)).toString('utf8')); } catch { return null; }
+  };
+  for (const name of names) {
+    const f = gist.files[name];
+    if (name === 'presence.ccw') {
+      if (f.content === cur.presence) continue;
+      const m = take(name, f);
+      if (m) msgs.push(m);
+      cur.presence = f.content;
+      continue;
+    }
+    if (!/^m\d+-/.test(name) || done.has(name)) continue;
+    const m = take(name, f);
+    if (m) { m._box = cur.gistId; m._name = name; msgs.push(m); }
+    done.add(name);
+  }
+  cur.etag = etag;
+  cur.done = [...done].filter(n => n in (gist.files || {})); // forget pruned names
+  return { msgs };
+}
+
 // Publish one sync message as one or more encrypted gist comments
-function postMessage(state, msg) {
+function postComment(state, msg) {
   const key = Buffer.from(state.key, 'base64');
   const enc = encrypt(gzipSync(Buffer.from(JSON.stringify(msg))), key);
   const id = randomUUID().slice(0, 8);
@@ -473,11 +597,40 @@ function decodeComments(comments, key, partials, selfClientId) {
   return msgs;
 }
 
+// Everything new: room comments (joins, older clients) + every collaborator's outbox.
+// `cur` holds the read position: the session's state, or the watcher's own copy (so peeking never marks anything read).
+function fetchNew(state, cur) {
+  const key = Buffer.from(state.key, 'base64');
+  const { comments, total } = fetchComments(state.gistId, cur.lastCommentId || 0, cur.seenCount || 0);
+  cur.seenCount = total;
+  for (const c of comments) cur.lastCommentId = Math.max(cur.lastCommentId || 0, c.id);
+  const msgs = decodeComments(comments, key, cur.partials || (cur.partials = {}), state.clientId);
+  cur.boxes = cur.boxes || {};
+  for (const m of msgs) {
+    if (m.outbox && m.from?.clientId && m.outbox !== state.outboxId) cur.boxes[m.from.clientId] = cur.boxes[m.from.clientId] || { gistId: m.outbox, name: m.from.name };
+  }
+  for (const [cid, box] of Object.entries(cur.boxes)) {
+    if (box.gone || cid === state.clientId) continue;
+    try {
+      const r = readOutbox(box, key);
+      if (r.gone) { box.gone = true; msgs.push({ v: 2, kind: 'leave', at: new Date().toISOString(), from: { clientId: cid, name: box.name }, _gone: true }); }
+      msgs.push(...r.msgs.filter(m => m.from?.clientId !== state.clientId));
+    } catch { /* offline or rate-limited — try again next time */ }
+  }
+  // The same message can arrive twice while older clients are around (outbox + comment)
+  const seen = new Set(cur.mids || []);
+  const out = [];
+  for (const m of msgs) {
+    if (m.mid && seen.has(m.mid)) continue;
+    if (m.mid) seen.add(m.mid);
+    out.push(m);
+  }
+  cur.mids = [...seen].slice(-500);
+  return out.sort((a, b) => (a.at || '').localeCompare(b.at || ''));
+}
+
 function receive(state) {
-  const { comments, total } = fetchComments(state.gistId, state.lastCommentId, state.seenCount);
-  state.seenCount = total;
-  for (const c of comments) state.lastCommentId = Math.max(state.lastCommentId, c.id);
-  return decodeComments(comments, Buffer.from(state.key, 'base64'), state.partials, state.clientId);
+  return fetchNew(state, state);
 }
 
 // --- Transcript → sync message ---
@@ -539,13 +692,33 @@ function extractActivity(lines, start, cwd, skipFirstTurn) {
 // Every outgoing file carries `prev` (the versions it is based on), so receivers can tell a clean
 // update from a concurrent edit.
 
-function detectFileChanges(state, touched) {
+function detectFileChanges(state, touched, { all = false } = {}) {
   const cwd = state.cwd;
   const old = loadManifest(state.sessionId) || {};
   const { manifest } = scanManifest(cwd);
   const cands = new Set(touched);
-  for (const [rel, k] of Object.entries(manifest)) if (old[rel] !== k) cands.add(rel);
-  for (const rel of Object.keys(old)) if (!(rel in manifest)) cands.add(rel);
+  if (all) { // everything that differs from what went through the room, including held-back files
+    for (const rel of Object.keys(manifest)) cands.add(rel);
+    for (const [rel, h] of Object.entries(state.synced)) if (h !== DELETED && !(rel in manifest)) cands.add(rel);
+  } else {
+    for (const [rel, k] of Object.entries(manifest)) if (old[rel] !== k) cands.add(rel);
+    for (const rel of Object.keys(old)) if (!(rel in manifest)) cands.add(rel);
+  }
+
+  // A huge batch (a downloaded image folder, a build output…) is held back instead of flooding the room.
+  // Files Claude edited still go out. The manifest moves on, so they aren't rescanned every time.
+  let held = null;
+  if (!all) {
+    const touchedSet = new Set(touched);
+    const bulk = [...cands].filter(r => !touchedSet.has(r));
+    const bytes = bulk.reduce((n, r) => n + (+String(manifest[r] || '').split(':')[1] || 0), 0);
+    if (bulk.length > BULK_FILES || bytes > BULK_BYTES) {
+      const dirs = {};
+      for (const r of bulk) { const d = r.includes('/') ? r.split('/')[0] + '/' : r; dirs[d] = (dirs[d] || 0) + 1; }
+      held = { count: bulk.length, bytes, dirs: Object.entries(dirs).sort((a, b) => b[1] - a[1]).slice(0, 3).map(([d, n]) => `${d} (${n})`), at: new Date().toISOString() };
+      for (const r of bulk) cands.delete(r);
+    }
+  }
 
   const files = [];
   const skipped = [];
@@ -576,12 +749,12 @@ function detectFileChanges(state, touched) {
     files.push({ path: rel, sha: h, prev, content: buf.toString('base64') });
     updates[rel] = h;
   }
-  return { files, skipped, updates, manifest };
+  return { files, skipped, updates, manifest, held };
 }
 
 // --- Push: publish what happened in this session since last push ---
 
-function push(state, transcriptPath, { items: withItems = true } = {}) {
+function push(state, transcriptPath, { items: withItems = true, all = false } = {}) {
   let items = [];
   let touched = [];
   let lines = null;
@@ -597,7 +770,7 @@ function push(state, transcriptPath, { items: withItems = true } = {}) {
     ({ items, touched } = extractActivity(lines, start, state.cwd, !!state.skipFirstTurn));
   }
 
-  const ch = detectFileChanges(state, touched);
+  const ch = detectFileChanges(state, touched, { all });
   if (items.length || ch.files.length || ch.skipped.length) {
     postMessage(state, {
       v: 2, kind: 'turn', at: new Date().toISOString(),
@@ -607,6 +780,7 @@ function push(state, transcriptPath, { items: withItems = true } = {}) {
   // Only commit local bookkeeping once the post succeeded
   for (const [rel, h] of Object.entries(ch.updates)) { state.synced[rel] = h; delete state.seen[rel]; }
   saveManifest(state.sessionId, ch.manifest);
+  if (ch.held) state.held = { ...ch.held, count: ch.held.count + (state.held?.count || 0), bytes: ch.held.bytes + (state.held?.bytes || 0) };
   if (lines) {
     state.transcriptPath = transcriptPath;
     state.pushedLines = lines.length;
@@ -718,7 +892,7 @@ function pull(state) {
   const names = new Set();
   const shout = []; // shown to the user directly, not just to Claude
   for (const msg of msgs) {
-    if (msg.kind === 'ping') continue;
+    if (msg.kind === 'ping' || msg.kind === 'outbox') continue;
     const who = msg.from?.name || 'collaborator';
     if (!forMe(msg, state.name)) continue;
     names.add(who);
@@ -836,14 +1010,44 @@ function ensureWatcher(st) {
   writeJson(watchPath(st.sessionId), { pid: child.pid });
 }
 
+// The watcher's own read position, so peeking never marks anything as read for the session
+const peekView = (st) => JSON.parse(JSON.stringify({
+  lastCommentId: st.lastCommentId || 0, seenCount: st.seenCount || 0, partials: {}, boxes: st.boxes || {}, mids: st.mids || [],
+}));
+// Move the watcher's position forward to wherever the session has read up to (never back)
+function syncView(view, st) {
+  view.lastCommentId = Math.max(view.lastCommentId, st.lastCommentId || 0);
+  view.seenCount = Math.max(view.seenCount, st.seenCount || 0);
+  for (const [cid, b] of Object.entries(st.boxes || {})) {
+    const v = view.boxes[cid];
+    if (!v) { view.boxes[cid] = JSON.parse(JSON.stringify(b)); continue; }
+    v.done = [...new Set([...(v.done || []), ...(b.done || [])])];
+    if (b.gone) v.gone = true;
+  }
+  view.mids = [...new Set([...view.mids, ...(st.mids || [])])].slice(-1000);
+}
+// Has the session itself already pulled this message?
+function consumed(st, m) {
+  if (m.mid && (st.mids || []).includes(m.mid)) return true;
+  if (m._box) return !!Object.values(st.boxes || {}).find(b => b.gistId === m._box && (b.done || []).includes(m._name));
+  return m._commentId ? m._commentId <= (st.lastCommentId || 0) : false;
+}
+
+// Rooms from before 2.4.0 get an outbox the first time they sync; it's announced with one comment
+function ensureOutbox(st) {
+  if (st.outboxId && st.outboxAnnounced) return;
+  if ((st.backoffUntil || 0) > Date.now()) throw new Error('backing off');
+  if (!st.outboxId) { createOutbox(st); saveState(st); }
+  postMessage(st, { v: 2, kind: 'outbox', outbox: st.outboxId, at: new Date().toISOString(), from: me(st) }, { comment: true });
+  st.outboxAnnounced = true;
+  saveState(st);
+}
+
 async function doWatch(sid) {
   const st0 = loadState(sid);
   if (!st0) return;
   writeJson(watchPath(sid), { pid: process.pid });
-  const key = Buffer.from(st0.key, 'base64');
-  const partials = {};
-  let lastId = st0.lastCommentId;
-  let seen = st0.seenCount || 0;
+  let view = peekView(st0);
   let pending = [];
   let unseen = [];
   let lastPing = 0;
@@ -853,7 +1057,7 @@ async function doWatch(sid) {
     if (Date.now() - lastPing >= PING_MS) {
       const cur = loadState(sid);
       if (!cur) break;
-      try { postMessage(cur, { v: 2, kind: 'ping', at: new Date().toISOString(), from: me(cur) }); lastPing = Date.now(); } catch { /* offline */ }
+      try { ensureOutbox(cur); postMessage(cur, { v: 2, kind: 'ping', at: new Date().toISOString(), from: me(cur) }); saveState(cur); lastPing = Date.now(); } catch { /* offline */ }
     }
     await sleep(POLL_MS);
     const st = loadState(sid);
@@ -865,14 +1069,11 @@ async function doWatch(sid) {
     if (idleFor > WATCH_STOP_AFTER_MS) break;
 
     // Anything the hooks already pulled into the session doesn't need a notification
-    if (st.lastCommentId > lastId) { lastId = st.lastCommentId; seen = Math.max(seen, st.seenCount || 0); }
-    pending = pending.filter(m => m._commentId > st.lastCommentId);
+    syncView(view, st);
+    pending = pending.filter(m => !consumed(st, m));
 
     try {
-      const r = fetchComments(st.gistId, lastId, seen);
-      seen = r.total;
-      for (const c of r.comments) lastId = Math.max(lastId, c.id);
-      const got = decodeComments(r.comments, key, partials, st.clientId);
+      const got = fetchNew(st, view);
       notePeers(sid, got);
       const real = got.filter(m => m.kind !== 'ping' && forMe(m, st.name));
       pending.push(...real);
@@ -882,7 +1083,7 @@ async function doWatch(sid) {
       continue;
     }
 
-    unseen = unseen.filter(m => m._commentId > (loadState(sid)?.lastCommentId ?? Infinity));
+    { const now = loadState(sid); unseen = now ? unseen.filter(m => !consumed(now, m)) : []; }
     writeJson(watchPath(sid), { pid: process.pid, unread: unseen.length });
     if (idleFor < IDLE_BEFORE_NOTIFY_MS) continue;
 
@@ -900,7 +1101,7 @@ async function doWatch(sid) {
           cur.inbox = [...(cur.inbox || []), { text: r.blocks.join('\n\n'), names: r.names, shout: r.shout }];
           saveState(cur);
         }
-        lastId = Math.max(lastId, cur.lastCommentId);
+        syncView(view, cur);
         unseen = [];
         applied = true;
       }, 0);
@@ -920,24 +1121,37 @@ async function doWatch(sid) {
 function cleanupExpiredGists() {
   try {
     const rows = gh(['api', 'gists', '--paginate', '-q',
-      `.[] | select(.description == "${ONCE_DESC}" or .description == "${ROOM_DESC}") | {id, description, created_at, updated_at, comments}`],
+      `.[] | select(.description == "${ONCE_DESC}" or .description == "${ROOM_DESC}" or (.description // "" | startswith("${OUTBOX_DESC}"))) | {id, description, created_at, updated_at, comments}`],
     { timeout: 15000 }).trim();
     if (!rows) return;
     const now = Date.now();
-    for (const line of rows.split('\n')) {
+    const gists = rows.split('\n').map(l => { try { return JSON.parse(l); } catch { return null; } }).filter(Boolean);
+    const outboxes = gists.filter(g => g.description.startsWith(OUTBOX_DESC));
+    const live = new Set();
+    for (const g of gists) {
       try {
-        const g = JSON.parse(line);
         if (g.description === ONCE_DESC) {
           if (now - Date.parse(g.created_at) > ONCE_EXPIRY_HOURS * 3600e3) deleteGist(g.id);
           continue;
         }
+        if (g.description !== ROOM_DESC) continue;
         let last = Date.parse(g.updated_at);
         if (g.comments > 0) {
           const pg = JSON.parse(gh(['api', `gists/${g.id}/comments?per_page=1&page=${g.comments}`], { timeout: 8000 }));
           if (pg[0]) last = Math.max(last, Date.parse(pg[0].created_at));
         }
-        if (now - last > ROOM_IDLE_DAYS * 86400e3) deleteGist(g.id);
-      } catch { /* skip */ }
+        for (const o of outboxes) if (o.description === OUTBOX_DESC + g.id) last = Math.max(last, Date.parse(o.updated_at));
+        if (now - last > ROOM_IDLE_DAYS * 86400e3) deleteGist(g.id); else live.add(g.id);
+      } catch { live.add(g.id); }
+    }
+    // Your outboxes in rooms that are gone (closed by their owner) or idle for a week
+    for (const o of outboxes) {
+      const room = o.description.slice(OUTBOX_DESC.length);
+      if (live.has(room)) continue;
+      if (now - Date.parse(o.updated_at) > ROOM_IDLE_DAYS * 86400e3) { deleteGist(o.id); continue; }
+      try { gh(['api', `gists/${room}`, '-q', '.id'], { timeout: 8000 }); } catch (err) {
+        if (/HTTP 404|Not Found/i.test(String(err.stderr || err.message))) deleteGist(o.id);
+      }
     }
   } catch { /* best-effort */ }
 }
@@ -1030,6 +1244,7 @@ function doExport(sessionId, projectDir, mode) {
     const st = newState({ sessionId, gistId, key, role: 'owner', cwd, transcriptPath: transcript, lines, name });
     st.skipFirstTurn = true; // don't sync the /cowork turn itself
     saveState(st);
+    try { ensureOutbox(st); } catch { /* created on the next sync */ }
     saveManifest(sessionId, scanManifest(cwd).manifest);
     recordBase(sessionId, cwd);
     console.log(`Shared! (${summary}) — live sync is ON`);
@@ -1101,8 +1316,12 @@ function doImport(code, projectDir) {
     recordBase(sessionId, cwd);
     if (data.owner) writeJson(peersPath(sessionId), { [data.owner]: { at: data.at || new Date().toISOString(), ver: data.ver } });
     try {
-      postMessage(st, { v: 2, kind: 'join', at: new Date().toISOString(), from: me(st) });
-    } catch { /* not fatal */ }
+      createOutbox(st);
+      saveState(st);
+      postMessage(st, { v: 2, kind: 'join', outbox: st.outboxId, at: new Date().toISOString(), from: me(st) }, { comment: true });
+      st.outboxAnnounced = true;
+      saveState(st);
+    } catch { /* not fatal — the outbox is created/announced on the next sync */ }
     console.log(`Joined live session from @${data.owner || 'collaborator'}! (${msgs} messages + project files)`);
     console.log('Live sync is ON — their new messages and file changes will arrive as you work.');
   } else {
@@ -1147,6 +1366,35 @@ function warnUnknown(sid, to) {
   const known = Object.keys(loadPeers(sid)).map(n => n.toLowerCase());
   const unknown = to.filter(n => !known.includes(n.toLowerCase()));
   if (unknown.length) console.log(`(Haven't seen ${unknown.map(n => '@' + n).join(', ')} in this room yet — names are GitHub usernames.)`);
+}
+
+const heldLine = (h) => `cowork · ⏸ ${h.count} changed files (${fmtBytes(h.bytes)}) were NOT synced — too many at once for live sync (mostly ${h.dirs.join(', ')}). `
+  + 'To keep them out for good, add the folder to a .coworkignore file (e.g. `img/`). To send them anyway: /cowork sync all';
+
+// Send everything that differs, including held-back bulk changes, in 1 MB batches
+const SYNC_ALL_MAX_BATCHES = 100;
+function doSyncAll(sid) {
+  const st = requireState(sid);
+  const legacy = legacyPeers(st);
+  if (legacy.length) die(`Not now: ${legacy.map(p => '@' + p.name).join(', ')} still run an older cc-cowork, which would get every batch as a gist comment (and an email). It updates itself within a day — try again after that.`);
+  let sent = 0, batches = 0;
+  for (; batches < SYNC_ALL_MAX_BATCHES; batches++) {
+    let n = 0;
+    try {
+      const ok = withLock(sid, () => { const cur = loadState(sid); n = push(cur, null, { items: false, all: true }); return true; });
+      if (!ok) die('Another sync is running — try again in a few seconds.');
+    } catch (err) {
+      console.log(`Stopped after ${sent} file(s): ${String(err.message || err).split('\n')[0]}. Run /cowork sync all again later to continue.`);
+      return;
+    }
+    if (!n) break;
+    sent += n;
+    console.log(`  batch ${batches + 1}: ${sent} file(s) sent so far`);
+    sleepSync(2000); // stay well under GitHub's content limits
+  }
+  if (batches >= SYNC_ALL_MAX_BATCHES) { console.log(`Sent ${sent} file(s) (100 MB). Run /cowork sync all again for the rest — giving others time to receive these first.`); return; }
+  updateState(sid, cur => { delete cur.held; });
+  console.log(sent ? `Done — sent ${sent} file(s) in ${batches} batch(es).` : 'Everything is already in sync.');
 }
 
 function doSay(sid, text) {
@@ -1334,6 +1582,7 @@ function doStatus(sid) {
   console.log(`Project: ${st.cwd} (${isGitRepo(st.cwd) ? 'git — follows .gitignore' : 'no git — skips node_modules/build dirs'})`);
   console.log(`Last sync: ${st.lastSyncAt || 'never'} · files synced: ${Object.keys(st.synced).length}`);
   console.log(`Notifications: ${st.notify === false ? 'off' : 'on'} · live background sync: ${st.live === false ? 'off' : 'on'}${wantsWatcher(st) && !watching ? ' (watcher starts with your next message)' : ''}`);
+  if (st.held) console.log(heldLine(st.held).replace('cowork · ', ''));
   const conflicts = Object.keys(st.seen || {});
   if (conflicts.length) console.log(`Unresolved conflicts: ${conflicts.join(', ')}`);
   const ps = presence(sid);
@@ -1355,6 +1604,7 @@ function doStop(sid) {
   } catch { /* ignore */ }
   removeSession(sid);
   if (st.role === 'owner') {
+    if (st.outboxId) deleteGist(st.outboxId);
     console.log(deleteGist(st.gistId) ? 'Room closed and deleted. Sync stopped for everyone.' : 'Sync stopped (could not delete the gist — remove it manually).');
   } else {
     console.log('Left the room. This session no longer syncs.');
@@ -1424,6 +1674,7 @@ async function doHook() {
 
 function hookSync(st, event, input) {
   try {
+    try { ensureOutbox(st); } catch { /* offline — next time */ }
     if (event === 'Stop') {
       push(st, input.transcript_path);
       if (st.activeRequest) {
@@ -1440,6 +1691,7 @@ function hookSync(st, event, input) {
         lines.push(...r.shout);
         if (r.count) lines.push(`synced ${r.count} update(s) from ${r.names.map(n => '@' + n).join(', ')}`);
         if (event === 'SessionStart') lines.push(`👥 cowork room: ${presenceLine(st.sessionId)}`);
+        if (st.held && !st.held.shown) { lines.push(heldLine(st.held)); st.held.shown = true; }
         lines.push(...versionHints(st));
         saveState(st);
       }
@@ -1535,7 +1787,7 @@ switch (command) {
     break;
   case 'hook': await doHook(); break;
   case 'watch': await doWatch(args[0]); break;
-  case 'sync': doSync(args[0], args[1]); break;
+  case 'sync': if (args[1] === 'all') doSyncAll(args[0]); else doSync(args[0], args[1]); break;
   case 'say': doSay(args[0], args.slice(1).join(' ')); break;
   case 'ask': doAsk(args[0], args.slice(1).join(' ')); break;
   case 'accept': doAccept(args[0], args[1]); break;

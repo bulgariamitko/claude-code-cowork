@@ -1,6 +1,6 @@
 {
   "name": "cc-cowork",
-  "version": "2.3.0",
+  "version": "2.4.0",
   "description": "Share Claude Code sessions with collaborators and keep them live-synced via encrypted codes",
   "type": "module",
   "bin": {
